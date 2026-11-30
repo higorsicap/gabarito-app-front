@@ -153,7 +153,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     marginBottom: 15,
     paddingHorizontal: 12,
-    backgroundColor: "#000000",
+    backgroundColor: "#ffffff",
+    color: "#000000",
+    fontSize: 16,
   },
 
   selectContainer: {
@@ -204,7 +206,7 @@ const styles = StyleSheet.create({
   option: {
     padding: 18,
     borderBottomWidth: 1,
-    borderBottomColor: "#eee",
+    borderBottomColor: "#000000",
   },
 
   optionText: {

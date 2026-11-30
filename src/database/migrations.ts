@@ -75,16 +75,19 @@ export function iniciarDb() {
 `);
 
   db.execAsync(`
-        CREATE TABLE
-            IF NOT EXISTS 'prova_sync_saed' (
-                id_prova_sync INTEGER PRIMARY KEY AUTOINCREMENT,
-                id_avaliacao_saed_mob INTEGER,
-                qr_code TEXT,
-                arq_prova TEXT,
-                sincronizado INTEGER NOT NULL DEFAULT 0,
-                data_sync DATETIME DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (id_avaliacao_saed_mob) REFERENCES avaliacao_saed_mob (id_avaliacao_saed_mob)
-            ); 
+        CREATE TABLE IF NOT EXISTS prova_sync_saed (
+            id_prova_sync INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_avaliacao_saed_mob INTEGER,
+            id_disciplina INTEGER,
+            qr_code TEXT,
+            arq_prova TEXT,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            sincronizado_servidor INTEGER NOT NULL DEFAULT 0,
+            data_sync DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY (id_avaliacao_saed_mob)
+                REFERENCES avaliacao_saed_mob (id_avaliacao_saed_mob)
+        );
     `);
 
   db.execAsync(`

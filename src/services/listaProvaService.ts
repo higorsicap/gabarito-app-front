@@ -2,17 +2,18 @@ const BASE_URL =
   "https://sicapteste.com.br/higor/backTeste/frontController.php";
 
 // 🔥 helper padrão
-function toFormBody(data: Record<string, any>) {
+// Helper padrão
+function toFormBody(data: Record<string, any>): string {
   return Object.keys(data)
     .map((key) => {
       const val = data[key];
-      // Se for null ou undefined, envia string vazia "" para manter a chave no POST
-      const formattedVal = val === null || val === undefined ? "" : val;
+
+      const formattedVal = val === null || val === undefined ? "" : String(val);
+
       return encodeURIComponent(key) + "=" + encodeURIComponent(formattedVal);
     })
     .join("&");
 }
-
 // 🔥 helper de request (centraliza tudo)
 async function postForm(data: Record<string, any>) {
   const response = await fetch(BASE_URL, {
@@ -25,18 +26,20 @@ async function postForm(data: Record<string, any>) {
 
   const text = await response.text();
 
-  // 🔥 DEBUG (importantíssimo no seu cenário)
+  // Verificar erros HTTP
   if (!response.ok) {
-    console.log("Erro HTTP:", text);
-    throw new Error("Erro na requisição");
+    console.error("Erro HTTP:", response.status, text);
+
+    throw new Error(`Erro na requisição: ${response.status}`);
   }
 
-  // 🔥 evita crash de JSON (se tiver var_dump, echo, etc)
+  // Validar retorno JSON
   try {
     return JSON.parse(text);
   } catch {
-    console.log("⚠️ Resposta não é JSON:", text);
-    return [];
+    console.error("Resposta não é JSON:", text);
+
+    throw new Error("Resposta inválida do servidor.");
   }
 }
 
@@ -115,6 +118,7 @@ export interface InserirRespostaParams {
   id_questao?: number;
   id_marcada?: number;
   id_correta?: number;
+  imagem_base64?: string;
   data_sincronizacao?: string;
 }
 
@@ -130,6 +134,7 @@ export async function inserirRespostasAunos(params?: InserirRespostaParams) {
     id_questao: params?.id_questao ?? "",
     id_marcada: params?.id_marcada ?? "",
     id_correta: params?.id_correta ?? "",
+    imagem_base64: params?.imagem_base64 ?? "",
     data_sincronizacao: params?.data_sincronizacao ?? new Date().toISOString(),
   });
 }

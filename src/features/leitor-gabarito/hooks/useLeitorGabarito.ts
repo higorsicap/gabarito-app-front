@@ -10,6 +10,7 @@ import {
   marcarSincronizado,
   obterPendentes,
   salvaGabarito,
+  salvarProvaIndividual,
   type prova_sync_saed,
 } from "@/src/database/services/leitorGabaritoRepository";
 
@@ -164,7 +165,7 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
     retorno: RespostaAPI,
     qrCodeOriginal: string,
     idAvaliacaoSaed: number | null = idAvaliacao,
-  ): Promise<ResultadoCorrecao | null> => {
+  ): Promise<{ resultado: ResultadoCorrecao; idDisciplina: number } | null> => {
     try {
       if (!retorno.sucesso || !retorno.dados?.cartao_respostas) {
         console.warn("Correção não realizada: retorno inválido da API.");
@@ -219,10 +220,43 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
 
       const cartao = retorno.dados.cartao_respostas;
 
-      if (!Array.isArray(cartao.gabaritos)) {
-        console.warn("Nenhuma disciplina retornada pela IA.");
-        return null;
+      if (!Array.isArray(cartao.gabaritos) || cartao.gabaritos.length !== 1) {
+        throw new Error("Cada imagem deve conter exatamente uma disciplina.");
       }
+
+      const normalizar = (nome: string) =>
+        nome
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLowerCase();
+
+      const nomeIA = cartao.gabaritos[0].disciplina;
+
+      if (typeof nomeIA !== "string" || !nomeIA.trim()) {
+        throw new Error("Disciplina não identificada pela IA.");
+      }
+
+      const disciplinas = avaliacaoSQLite.disciplina.filter(
+        (disciplina) =>
+          typeof disciplina.desc_disciplina === "string" &&
+          normalizar(disciplina.desc_disciplina) === normalizar(nomeIA),
+      );
+
+      if (disciplinas.length !== 1) {
+        throw new Error(
+          `Disciplina sem correspondência única no SQLite: ${nomeIA}`,
+        );
+      }
+
+      const idDisciplina = Number(disciplinas[0].id_disciplina);
+
+      if (!Number.isSafeInteger(idDisciplina) || idDisciplina <= 0) {
+        throw new Error("ID da disciplina inválido.");
+      }
+
+      console.log("[Gabarito] Disciplina identificada:", idDisciplina, nomeIA);
 
       const resultado = compararTodasDisciplinas(
         avaliacaoSQLite,
@@ -270,11 +304,10 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
         "============================================",
       );
 
-      return resultado;
+      return { resultado, idDisciplina };
     } catch (error) {
       console.error("Erro ao corrigir gabarito:", error);
-
-      return null;
+      throw error;
     }
   };
 
@@ -442,14 +475,12 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
       const registros: prova_sync_saed[] = await Promise.all(
         filaParaSalvar.map(async (p) => ({
           id_avaliacao_saed_mob: idAvaliacaoLocal,
-
+          id_disciplina: null,
           qr_code: p.dadosQR.raw,
-
           arq_prova: await copiarImagemParaPermanente(p.imagemUri),
-
           data_sync: new Date().toISOString(),
-
           sincronizado: 0,
+          sincronizado_servidor: 0,
         })),
       );
 
@@ -532,15 +563,30 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
             idAvaliacaoSaed,
           );
 
-          if (correcao) {
-            novasCorrecoes.push(correcao);
+          if (!retorno.sucesso || !correcao) {
+            throw new Error(
+              retorno.mensagem ??
+                "Não foi possível corrigir e salvar as respostas da prova.",
+            );
           }
 
-          // Mantém a regra original:
-          // sucesso na API significa envio sincronizado.
-          if (retorno.sucesso && prova.id_prova_sync) {
-            await marcarSincronizado(prova.id_prova_sync, prova.arq_prova);
+          if (!prova.id_prova_sync) {
+            throw new Error("ID local da prova não encontrado.");
           }
+
+          await marcarSincronizado(
+            prova.id_prova_sync,
+            prova.arq_prova,
+            correcao.idDisciplina,
+          );
+
+          novasCorrecoes.push(correcao.resultado);
+
+          console.log("========== IMAGEM PRESERVADA ==========");
+          console.log("ID da prova:", prova.id_prova_sync);
+          console.log("Imagem:", prova.arq_prova);
+          console.log("Aguardando sincronização com o servidor.");
+          console.log("=======================================");
 
           novosResultados.push({
             id: prova.id_prova_sync ?? 0,
@@ -611,28 +657,76 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
       }));
 
       try {
+        // 1. Valida o QR Code
         const idQR = obterIdAvaliacaoQR(prova.dadosQR.raw);
 
         if (idAvaliacao === null || idQR !== idAvaliacao) {
           throw new Error("O QR Code não pertence à avaliação selecionada.");
         }
 
-        // Envia o JSON original do QR Code para a API.
-        const retorno = await enviarUmaProva(
-          prova.imagemUri,
-          prova.dadosQR.raw,
-        );
+        // 2. Busca a avaliação no SQLite
+        const avaliacaoSQLite = await obterGabaritoAvaliacao(idAvaliacao);
 
-        // Corrige com o gabarito oficial do SQLite.
+        if (!avaliacaoSQLite) {
+          throw new Error("Avaliação não encontrada no SQLite.");
+        }
+
+        // 3. Salva a imagem permanentemente
+        const caminhoImagem = await copiarImagemParaPermanente(prova.imagemUri);
+
+        // 4. Registra a prova antes do envio
+        const idProvaSync = await salvarProvaIndividual({
+          id_avaliacao_saed_mob: avaliacaoSQLite.id_avaliacao_saed_mob,
+          id_disciplina: null,
+
+          qr_code: prova.dadosQR.raw,
+
+          arq_prova: caminhoImagem,
+
+          data_sync: new Date().toISOString(),
+
+          sincronizado: 0,
+
+          sincronizado_servidor: 0,
+        });
+
+        console.log("========== PROVA SALVA LOCALMENTE ==========");
+        console.log("ID da prova:", idProvaSync);
+        console.log("QR Code:", prova.dadosQR.raw);
+        console.log("Imagem:", caminhoImagem);
+        console.log("==========================================");
+
+        // 5. Envia a imagem permanente para a IA
+        const retorno = await enviarUmaProva(caminhoImagem, prova.dadosQR.raw);
+
+        // 6. Corrige e salva as respostas no SQLite
         const correcao = await corrigirProva(
           retorno,
           prova.dadosQR.raw,
           idAvaliacao,
         );
 
-        if (correcao) {
-          novasCorrecoes.push(correcao);
+        if (!retorno.sucesso || !correcao) {
+          throw new Error(
+            retorno.mensagem ?? "Não foi possível corrigir e salvar a prova.",
+          );
         }
+
+        // 7. Marca como corrigida, sem apagar a imagem
+        await marcarSincronizado(
+          idProvaSync,
+          caminhoImagem,
+          correcao.idDisciplina,
+        );
+
+        novasCorrecoes.push(correcao.resultado);
+
+        console.log("========== PROVA CORRIGIDA ==========");
+        console.log("ID da prova:", idProvaSync);
+        console.log("Imagem:", caminhoImagem);
+        console.log("sincronizado: 1");
+        console.log("sincronizado_servidor: 0");
+        console.log("=====================================");
 
         novosResultados.push({
           id: prova.id,
@@ -661,6 +755,8 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
         imagemAtual: "",
       }));
     }
+
+    await atualizarContadorPendentes();
 
     setResultados(novosResultados);
     setCorrecoes(novasCorrecoes);
