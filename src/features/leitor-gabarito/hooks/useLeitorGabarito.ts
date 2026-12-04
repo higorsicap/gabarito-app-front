@@ -1,3 +1,4 @@
+import { db } from "@/src/database/database";
 import { useEffect, useRef, useState } from "react";
 import { Alert, Animated } from "react-native";
 
@@ -7,7 +8,6 @@ import DocumentScanner from "react-native-document-scanner-plugin";
 import {
   contarPendentes,
   copiarImagemParaPermanente,
-  marcarSincronizado,
   obterPendentes,
   salvaGabarito,
   salvarProvaIndividual,
@@ -159,13 +159,34 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
     }
   }, [online]);
 
+  // Uma imagem física, um registro corrigido por disciplina.
+  const marcarDisciplinasSincronizadas = async (idProva: number, ids: number[]) => {
+    if (!ids.length) throw new Error("Nenhuma disciplina para vincular.");
+    await db.withExclusiveTransactionAsync(async (tx) => {
+      const atualizado = await tx.runAsync(
+        "UPDATE prova_sync_saed SET id_disciplina = ?, sincronizado = 1 WHERE id_prova_sync = ? AND sincronizado = 0",
+        [ids[0], idProva],
+      );
+      if (atualizado.changes !== 1) throw new Error("Registro pendente não encontrado.");
+      for (const id of ids.slice(1)) {
+        const inserido = await tx.runAsync(
+          `INSERT INTO prova_sync_saed (id_avaliacao_saed_mob, id_disciplina, qr_code, arq_prova, data_sync, sincronizado, sincronizado_servidor)
+           SELECT id_avaliacao_saed_mob, ?, qr_code, arq_prova, data_sync, 1, 0
+           FROM prova_sync_saed WHERE id_prova_sync = ?`,
+          [id, idProva],
+        );
+        if (inserido.changes !== 1) throw new Error("Não foi possível vincular a disciplina.");
+      }
+    });
+  };
+
   // ─── Correção automática ───────────────────────────────
 
   const corrigirProva = async (
     retorno: RespostaAPI,
     qrCodeOriginal: string,
     idAvaliacaoSaed: number | null = idAvaliacao,
-  ): Promise<{ resultado: ResultadoCorrecao; idDisciplina: number } | null> => {
+  ): Promise<{ resultado: ResultadoCorrecao; idsDisciplinas: number[] } | null> => {
     try {
       if (!retorno.sucesso || !retorno.dados?.cartao_respostas) {
         console.warn("Correção não realizada: retorno inválido da API.");
@@ -220,48 +241,39 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
 
       const cartao = retorno.dados.cartao_respostas;
 
-      if (!Array.isArray(cartao.gabaritos) || cartao.gabaritos.length !== 1) {
-        throw new Error("Cada imagem deve conter exatamente uma disciplina.");
+      if (!Array.isArray(cartao.gabaritos) || cartao.gabaritos.length === 0) {
+        throw new Error("Nenhuma disciplina foi identificada no gabarito.");
       }
 
-      const normalizar = (nome: string) =>
-        nome
-          .normalize("NFD")
-          .replace(/[\u0300-\u036f]/g, "")
-          .trim()
-          .replace(/\s+/g, " ")
-          .toLowerCase();
-
-      const nomeIA = cartao.gabaritos[0].disciplina;
-
-      if (typeof nomeIA !== "string" || !nomeIA.trim()) {
-        throw new Error("Disciplina não identificada pela IA.");
+      const normalizar = (nome: string) => nome.normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+      const idsDisciplinas: number[] = [];
+      for (const gabarito of cartao.gabaritos) {
+        const id = Number(gabarito.identificador);
+        const disciplina = avaliacaoSQLite.disciplina.find(d => Number(d.id_disciplina) === id);
+        if (!Number.isSafeInteger(id) || id <= 0 || !disciplina) {
+          throw new Error(`Disciplina não encontrada no SQLite: ${gabarito.identificador}`);
+        }
+        if (typeof gabarito.disciplina !== "string" ||
+            normalizar(gabarito.disciplina) !== normalizar(disciplina.desc_disciplina)) {
+          throw new Error(`Nome da disciplina divergente: ${gabarito.disciplina}`);
+        }
+        if (idsDisciplinas.includes(id)) {
+          throw new Error(`Disciplina duplicada: ${id}`);
+        }
+        idsDisciplinas.push(id);
       }
-
-      const disciplinas = avaliacaoSQLite.disciplina.filter(
-        (disciplina) =>
-          typeof disciplina.desc_disciplina === "string" &&
-          normalizar(disciplina.desc_disciplina) === normalizar(nomeIA),
-      );
-
-      if (disciplinas.length !== 1) {
-        throw new Error(
-          `Disciplina sem correspondência única no SQLite: ${nomeIA}`,
-        );
-      }
-
-      const idDisciplina = Number(disciplinas[0].id_disciplina);
-
-      if (!Number.isSafeInteger(idDisciplina) || idDisciplina <= 0) {
-        throw new Error("ID da disciplina inválido.");
-      }
-
-      console.log("[Gabarito] Disciplina identificada:", idDisciplina, nomeIA);
+      console.log("[Gabarito] Disciplinas identificadas:", idsDisciplinas);
 
       const resultado = compararTodasDisciplinas(
         avaliacaoSQLite,
         cartao.gabaritos,
       );
+
+      if (resultado.disciplinas.length !== idsDisciplinas.length || resultado.total_inconsistentes > 0) {
+        console.error("[Gabarito] Correção inconsistente:", JSON.stringify(resultado));
+        throw new Error("Gabarito inconsistente. Confira as alternativas cadastradas.");
+      }
 
       // Identifica o estudante pelo QR Code
       const idEstudanteOrigem = Number(dadosQR.ieo);
@@ -304,7 +316,7 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
         "============================================",
       );
 
-      return { resultado, idDisciplina };
+      return { resultado, idsDisciplinas };
     } catch (error) {
       console.error("Erro ao corrigir gabarito:", error);
       throw error;
@@ -574,11 +586,7 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
             throw new Error("ID local da prova não encontrado.");
           }
 
-          await marcarSincronizado(
-            prova.id_prova_sync,
-            prova.arq_prova,
-            correcao.idDisciplina,
-          );
+          await marcarDisciplinasSincronizadas(prova.id_prova_sync, correcao.idsDisciplinas);
 
           novasCorrecoes.push(correcao.resultado);
 
@@ -713,11 +721,7 @@ export default function useLeitorGabarito(idAvaliacao: number | null) {
         }
 
         // 7. Marca como corrigida, sem apagar a imagem
-        await marcarSincronizado(
-          idProvaSync,
-          caminhoImagem,
-          correcao.idDisciplina,
-        );
+        await marcarDisciplinasSincronizadas(idProvaSync, correcao.idsDisciplinas);
 
         novasCorrecoes.push(correcao.resultado);
 
